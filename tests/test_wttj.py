@@ -15,6 +15,7 @@ from jobscraper.models.job import (
     ContractType,
     DatePosted,
     ExperienceLevel,
+    JobStatus,
     SearchCriteria,
     SortBy,
     WorkplaceType,
@@ -82,7 +83,7 @@ def test_build_filters_applies_france_but_ignores_experience_salary_and_workplac
     assert "remote:" not in filters
 
 
-def test_search_uses_date_index_and_removes_wrong_temporary_contracts(
+def test_search_uses_date_index_and_keeps_incompatible_contracts(
     monkeypatch,
 ) -> None:
     scraper = WTTJScraper()
@@ -110,11 +111,12 @@ def test_search_uses_date_index_and_removes_wrong_temporary_contracts(
 
     jobs = list(scraper.search(criteria))
 
-    assert [job.id for job in jobs] == ["wttj_cdd"]
+    assert {job.id for job in jobs} == {"wttj_cdd", "wttj_interim"}
+    assert jobs[0].relevance_score > jobs[1].relevance_score
     assert calls[0][1]["index_name"] == scraper.ALGOLIA_DATE_INDEX
 
 
-def test_precise_title_rejects_full_text_false_positives_before_details(
+def test_precise_title_ranks_false_positives_lower_after_details(
     monkeypatch,
 ) -> None:
     scraper = WTTJScraper()
@@ -146,12 +148,12 @@ def test_precise_title_rejects_full_text_false_positives_before_details(
         scraper.search(SearchCriteria(title="Developpeur", max_results=10))
     )
 
-    assert [job.id for job in jobs] == ["wttj_developer"]
-    assert detail_ids == ["wttj_developer"]
+    assert [job.id for job in jobs] == ["wttj_developer", "wttj_banker"]
+    assert detail_ids == ["wttj_banker", "wttj_developer"]
     assert calls[0][1]["title_only"] is True
 
 
-def test_junior_filter_rejects_title_words_before_details(monkeypatch) -> None:
+def test_junior_preference_keeps_uncertain_titles_and_enriches_all(monkeypatch) -> None:
     scraper = WTTJScraper()
     detail_ids = []
 
@@ -184,8 +186,13 @@ def test_junior_filter_rejects_title_words_before_details(monkeypatch) -> None:
         )
     )
 
-    assert [job.id for job in jobs] == ["wttj_junior"]
-    assert detail_ids == ["wttj_junior"]
+    assert jobs[0].id == "wttj_junior"
+    assert {job.id for job in jobs} == {
+        "wttj_senior", "wttj_expert", "wttj_cpp", "wttj_internship", "wttj_junior",
+    }
+    assert detail_ids == [
+        "wttj_senior", "wttj_expert", "wttj_cpp", "wttj_internship", "wttj_junior",
+    ]
 
 
 def test_precise_title_matching_is_accent_and_word_aware() -> None:
@@ -263,7 +270,7 @@ def test_description_experience_overrides_numeric_field() -> None:
     assert junior is not None and junior.experience_level == ExperienceLevel.JUNIOR
     assert senior is not None and senior.experience_level == ExperienceLevel.SENIOR
     assert unknown is not None
-    assert not scraper._matches_criteria(
+    assert scraper._matches_criteria(
         unknown, SearchCriteria(experience_levels=[ExperienceLevel.JUNIOR])
     )
     assert not scraper._matches_criteria(
@@ -350,7 +357,7 @@ class WTTJDetailsTests(unittest.TestCase):
         self.assertEqual(job.experience_level, ExperienceLevel.JUNIOR)
         self.assertIn("deux années", job.description)
 
-    def test_pagination_counts_matches_not_candidates_and_skips_duplicates(self):
+    def test_pagination_collects_unique_candidates_before_ranking(self):
         first = _hit("senior", "Java", experience=0)
         second = _hit("junior", "Java", experience=8)
         pages = [
@@ -369,15 +376,15 @@ class WTTJDetailsTests(unittest.TestCase):
                 jobs = list(self.scraper.search(SearchCriteria(
                     keywords=["Java"],
                     experience_levels=[ExperienceLevel.JUNIOR],
-                    max_results=1,
+                    max_results=2,
                 )))
 
-        self.assertEqual([job.id for job in jobs], ["wttj_junior"])
+        self.assertEqual([job.id for job in jobs], ["wttj_junior", "wttj_senior"])
         self.assertEqual(jobs[0].experience_level, ExperienceLevel.JUNIOR)
         self.assertEqual(search.call_count, 2)
         self.assertEqual(details.call_count, 2)
 
-    def test_failed_details_are_not_returned_as_summary_only_matches(self):
+    def test_failed_details_are_persisted_below_verified_matches(self):
         hit = _hit("failed", "Java", experience=0)
         with patch.object(self.scraper, "_fetch_algolia", return_value={
             "hits": [hit, _hit("passed", "Java")], "nbPages": 1,
@@ -391,8 +398,9 @@ class WTTJDetailsTests(unittest.TestCase):
 
         self.assertEqual([job.id for job in jobs], ["wttj_passed"])
         self.assertEqual(self.scraper.detail_failures, 1)
+        self.assertEqual(self.scraper._store.get("wttj", "wttj_failed").status, JobStatus.RETRY_PENDING)
 
-    def test_removed_archived_empty_and_malformed_details_are_rejected(self):
+    def test_standalone_unavailable_details_return_none_and_empty_details_are_partial(self):
         archived = _detail_payload()
         archived["job"]["status"] = "archived"
         empty = _detail_payload()
@@ -405,20 +413,24 @@ class WTTJDetailsTests(unittest.TestCase):
         ]
         with patch.object(self.scraper._session, "get", side_effect=responses):
             for index in range(4):
-                self.assertIsNone(self.scraper.get_job_details(
+                job = self.scraper.get_job_details(
                     f"https://www.welcometothejungle.com/fr/companies/acme/jobs/job-{index}"
-                ))
+                )
+                if index == 2:
+                    self.assertEqual(job.status, JobStatus.PARTIAL)
+                else:
+                    self.assertIsNone(job)
 
         self.assertEqual(self.scraper.unavailable_jobs, 2)
-        self.assertEqual(self.scraper.detail_failures, 2)
+        self.assertEqual(self.scraper.detail_failures, 1)
 
-    def test_experience_unknown_after_details_does_not_satisfy_filter(self):
+    def test_experience_unknown_after_details_is_not_incompatible(self):
         payload = _detail_payload()["job"]
         payload["description"] = "<p>Développer nos applications Java.</p>"
         job = self.scraper._parse_job_details(payload, "acme", "job-detail")
 
         self.assertIsNone(job.experience_level)
-        self.assertFalse(self.scraper._matches_criteria(
+        self.assertTrue(self.scraper._matches_criteria(
             job, SearchCriteria(experience_levels=[ExperienceLevel.JUNIOR])
         ))
         self.assertTrue(self.scraper._matches_criteria(job, SearchCriteria()))

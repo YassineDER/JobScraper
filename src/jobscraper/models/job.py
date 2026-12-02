@@ -49,6 +49,23 @@ class SortBy(str, Enum):
     DATE = "date"              # Par date (plus récent)
 
 
+class JobStatus(str, Enum):
+    """État de vérification, indépendant de la pertinence de l'offre."""
+
+    VERIFIED = "verified"
+    PARTIAL = "partial"
+    RETRY_PENDING = "retry_pending"
+    UNAVAILABLE = "unavailable"
+
+
+class PreferenceMatch(str, Enum):
+    """Une donnée absente ne prouve jamais une incompatibilité."""
+
+    COMPATIBLE = "compatible"
+    INCOMPATIBLE = "incompatible"
+    UNKNOWN = "unknown"
+
+
 class JobOffer(BaseModel):
     """Modèle représentant une offre d'emploi."""
 
@@ -66,11 +83,18 @@ class JobOffer(BaseModel):
     description: Optional[str] = Field(None, description="Description complète du poste")
 
     contract_type: Optional[ContractType] = Field(None, description="Type de contrat")
+    workplace_type: Optional[WorkplaceType] = None
+    salary_min: Optional[float] = Field(None, description="Salaire annuel minimum déclaré")
     experience_level: Optional[ExperienceLevel] = Field(None, description="Niveau d'expérience requis")
     application_activity: Optional[str] = Field(
         None,
         description="Indication LinkedIn sur le nombre de candidatures ou de clics",
     )
+    status: JobStatus = JobStatus.PARTIAL
+    enrichment_error: Optional[str] = None
+    experience_match: PreferenceMatch = PreferenceMatch.UNKNOWN
+    relevance_score: float = Field(default=0, ge=0, le=100)
+    matched_queries: List[str] = Field(default_factory=list)
 
     # Métadonnées
     posted_at: Optional[datetime] = Field(None, description="Date de publication")
@@ -97,8 +121,8 @@ class SearchCriteria(BaseModel):
     """Critères de recherche d'offres d'emploi."""
 
     # Recherche principale
-    keywords: List[str] = Field(default_factory=list, description="Mots-clés de recherche")
-    title: Optional[str] = Field(None, description="Titre de poste exact")
+    keywords: List[str] = Field(default_factory=list, description="Recherches indépendantes à fusionner")
+    title: Optional[str] = Field(None, description="Intitulé recherché, requête dédiée et préférence")
     location: str = Field(default="France", description="Localisation recherchée")
     radius_km: Optional[int] = Field(None, description="Rayon de recherche en km (5, 10, 25, 50, 100)")
 
@@ -127,7 +151,7 @@ class SearchCriteria(BaseModel):
 
     # Tri et pagination
     sort_by: SortBy = Field(default=SortBy.RELEVANCE, description="Tri des résultats")
-    max_results: int = Field(default=100, description="Nombre maximum de résultats")
+    max_results: int = Field(default=100, ge=1, description="Maximum renvoyé par source après fusion et classement")
 
     # Compatibilité (deprecated, utiliser date_posted)
     posted_within_days: Optional[int] = Field(None, description="[Deprecated] Utiliser date_posted")

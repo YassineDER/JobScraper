@@ -18,13 +18,14 @@ from jobscraper.models.job import (
     DatePosted,
     ExperienceLevel,
     JobOffer,
+    JobStatus,
     SearchCriteria,
     SortBy,
+    WorkplaceType,
 )
 from jobscraper.scrapers.base import BaseScraper
 from jobscraper.utils.experience import experience_level_from_description
 from jobscraper.utils.geocoding import geocode
-from jobscraper.utils.title_filters import junior_title_is_excluded
 
 
 class WTTJScraper(BaseScraper):
@@ -110,150 +111,61 @@ class WTTJScraper(BaseScraper):
         )
         self._session.mount("https://", HTTPAdapter(max_retries=retries))
 
-    def search(self, criteria: SearchCriteria) -> Iterator[JobOffer]:
-        """
-        Recherche des offres d'emploi sur WTTJ via Algolia.
+    enrich_by_default = True
 
-        Args:
-            criteria: Critères de recherche
-
-        Yields:
-            JobOffer: Les offres d'emploi trouvées
-        """
-        jobs_found = 0
-        max_results = criteria.max_results
-        page = 0
-        seen_ids: set = set()
-        unknown_experience_count = 0
-        junior_title_exclusions = 0
-        self._known_jobs.clear()
-        self._details_cache.clear()
-        self.detail_failures = 0
-        self.unavailable_jobs = 0
-
-        # Géocodage pour recherche avec rayon
-        coords: Optional[Tuple[float, float]] = None
-        radius_m: Optional[int] = None
-        use_geo = False
-        if criteria.location and criteria.radius_km:
+    def _search(self, criteria: SearchCriteria) -> Iterator[JobOffer]:
+        """Parcourt une requête Algolia et renvoie toutes les cartes de chaque page."""
+        coords = None
+        radius_m = None
+        if criteria.location and criteria.location.strip().casefold() != "france":
             coords = geocode(criteria.location)
             if coords:
-                radius_m = criteria.radius_km * 1000  # Convertir km en mètres
-                use_geo = True
-
-        query = self._build_query(criteria, use_geo=use_geo)
+                radius_m = (criteria.radius_km or 25) * 1000
+            else:
+                logger.warning("Géocodage WTTJ impossible pour {}, recherche élargie", criteria.location)
+        query = self._build_query(criteria)
         filters = self._build_filters(criteria)
-        cutoff = self._date_cutoff(criteria)
         index_name = (
-            self.ALGOLIA_DATE_INDEX
-            if criteria.sort_by == SortBy.DATE
+            self.ALGOLIA_DATE_INDEX if criteria.sort_by == SortBy.DATE
             else self.ALGOLIA_INDEX
         )
-
-        if use_geo:
-            logger.info(f"Recherche WTTJ: query='{query}', coords={coords}, rayon={criteria.radius_km}km")
-        elif criteria.location and criteria.radius_km:
-            logger.warning(f"Géocodage échoué pour {criteria.location}, recherche sans rayon")
-            logger.info(f"Recherche WTTJ: query='{query}'")
-        else:
-            logger.info(f"Recherche WTTJ: query='{query}'")
-
-        while jobs_found < max_results:
+        page = 0
+        count = 0
+        seen_ids = set()
+        while count < criteria.max_results:
             try:
                 results = self._fetch_algolia(
-                    query,
-                    filters,
-                    page,
-                    coords,
-                    radius_m,
-                    index_name=index_name,
-                    title_only=bool(criteria.title),
+                    query, filters, page, coords, radius_m,
+                    index_name=index_name, title_only=bool(criteria.title),
                 )
-
-                if not results.get("hits"):
-                    logger.info("Plus d'offres trouvées")
+                hits = results.get("hits", [])
+                if not hits:
                     break
-
-                for hit in results["hits"]:
-                    if jobs_found >= max_results:
-                        break
-
+                for hit in hits:
                     job = self._parse_hit(
-                        hit,
-                        prefer_france=criteria.location.strip().casefold() == "france",
+                        hit, prefer_france=criteria.location.strip().casefold() == "france",
                     )
                     if job is None or job.id in seen_ids:
                         continue
-                    # Algolia normally searches the summary too and applies
-                    # stemming ("developpeur" can match "développer"). In a
-                    # precise title search, reject those false positives before
-                    # the much slower detail request.
-                    if criteria.title and not self._title_matches(
-                        job.title, criteria.title
-                    ):
-                        continue
-                    if (
-                        ExperienceLevel.JUNIOR in criteria.experience_levels
-                        and self._junior_title_is_excluded(job.title)
-                    ):
-                        junior_title_exclusions += 1
-                        continue
-                    # Dédupliquer avant tout appel de détail, même si l'offre
-                    # est ensuite rejetée ou indisponible.
                     seen_ids.add(job.id)
-                    self._known_jobs[job.id] = job
-                    self._known_jobs[str(job.url)] = job
-                    detailed = self.get_job_details(job.id)
-                    if detailed and criteria.experience_levels and detailed.experience_level is None:
-                        unknown_experience_count += 1
-                    if detailed and self._matches_criteria(detailed, criteria, cutoff):
-                        jobs_found += 1
-                        yield detailed
-
-                if jobs_found >= max_results:
-                    break
-
-                # Vérifier s'il y a plus de pages
+                    count += 1
+                    yield job
                 total_pages = results.get("nbPages", 1)
                 if page >= total_pages - 1:
                     if results.get("nbHits", 0) > total_pages * self.hits_per_page:
-                        logger.warning(
-                            "WTTJ limite la pagination à {} offres sur {} correspondances",
-                            total_pages * self.hits_per_page,
-                            results["nbHits"],
-                        )
+                        logger.warning("WTTJ limite la pagination à {} offres sur {} correspondances",
+                                       total_pages * self.hits_per_page, results["nbHits"])
                     break
-
                 page += 1
-
-            except (requests.RequestException, ValueError) as e:
-                logger.error(f"Erreur recherche WTTJ: {e}")
+            except (requests.RequestException, ValueError) as exc:
+                logger.error("Erreur recherche WTTJ '{}': {}", query, exc)
                 break
-
-        logger.info(f"Recherche terminée: {jobs_found} offres uniques trouvées")
-        if unknown_experience_count:
-            logger.info(
-                "WTTJ: {} offre(s) exclue(s), expérience non identifiable dans les détails",
-                unknown_experience_count,
-            )
-        if junior_title_exclusions:
-            logger.info(
-                "WTTJ: {} offre(s) exclue(s) avant chargement des détails "
-                "(titre incompatible avec le filtre junior)",
-                junior_title_exclusions,
-            )
-        if self.detail_failures:
-            logger.warning(
-                "WTTJ: {} offre(s) non vérifiée(s), exclue(s) car les détails "
-                "n'ont pas pu être récupérés. Les résultats peuvent être incomplets.",
-                self.detail_failures,
-            )
 
     def get_job_details(self, job_id: str) -> Optional[JobOffer]:
         """Charge les détails publics depuis une URL WTTJ ou un ID déjà rencontré.
 
-        L'API publique du site expose le contenu intégral de la page, contrairement
-        à Algolia. Aucune offre de liste n'est renvoyée en repli en cas d'échec.
+        Les données de liste restent disponibles avec un statut explicite
+        lorsque la fiche ne peut pas être vérifiée.
         """
         listing = self._known_jobs.get(job_id)
         url = str(listing.url) if listing else job_id
@@ -288,6 +200,11 @@ class WTTJScraper(BaseScraper):
             if response.status_code in (404, 410):
                 self.unavailable_jobs += 1
                 logger.info("Offre WTTJ retirée: {}", url)
+                if listing:
+                    detailed = listing.model_copy(update={
+                        "status": JobStatus.UNAVAILABLE,
+                        "enrichment_error": f"HTTP {response.status_code}",
+                    })
             else:
                 response.raise_for_status()
                 payload = response.json()
@@ -297,13 +214,22 @@ class WTTJScraper(BaseScraper):
                 if data.get("archived_at") or data.get("status") not in (None, "published"):
                     self.unavailable_jobs += 1
                     logger.info("Offre WTTJ non publiée: {}", url)
+                    if listing:
+                        detailed = listing.model_copy(update={
+                            "status": JobStatus.UNAVAILABLE,
+                            "enrichment_error": "Offre archivée ou non publiée",
+                        })
                 else:
                     detailed = self._parse_job_details(data, organization_slug, job_slug, listing)
         except (requests.RequestException, ValueError) as exc:
             self.detail_failures += 1
             logger.warning("Détails WTTJ non vérifiés pour {}: {}", url, exc)
+            if listing:
+                detailed = self._detail_error(listing, exc)
 
-        self._details_cache[cache_key] = detailed
+        # Une panne transitoire doit pouvoir être réessayée, même dans cette session.
+        if detailed and detailed.status != JobStatus.RETRY_PENDING:
+            self._details_cache[cache_key] = detailed
         return detailed.model_copy(deep=True) if detailed else None
 
     def _throttle(self) -> None:
@@ -357,8 +283,6 @@ class WTTJScraper(BaseScraper):
         description = self._html_text(data.get("description"))
         profile = self._html_text(data.get("profile"))
         process = self._html_text(data.get("recruitment_process"))
-        if not description and not profile:
-            raise ValueError("Description et profil absents des détails")
 
         organization_data = data.get("organization") or {}
         if not isinstance(organization_data, dict):
@@ -398,6 +322,10 @@ class WTTJScraper(BaseScraper):
             if not data.get("contract_type"):
                 job.contract_type = listing.contract_type
         job.description = "\n\n".join(text for text in (description, profile, process) if text)
+        job.status = JobStatus.VERIFIED if description or profile else JobStatus.PARTIAL
+        if not description and not profile:
+            job.enrichment_error = "Description et profil absents des détails"
+            job.description = listing.description if listing else None
         inferred = experience_level_from_description(
             self._candidate_requirements(description, profile)
         )
@@ -468,13 +396,12 @@ class WTTJScraper(BaseScraper):
         response.raise_for_status()
         return response.json()
 
-    def _build_query(self, criteria: SearchCriteria, use_geo: bool = False) -> str:
+    def _build_query(self, criteria: SearchCriteria) -> str:
         """
         Construit la requête de recherche.
 
         Args:
             criteria: Critères de recherche
-            use_geo: Si True, n'inclut pas la location (filtrée par géoloc)
 
         Returns:
             Texte de recherche
@@ -485,10 +412,6 @@ class WTTJScraper(BaseScraper):
             parts.append(criteria.title)
         if criteria.keywords:
             parts.extend(criteria.keywords)
-        # N'ajouter la location que si on n'utilise pas la recherche géographique
-        if not use_geo and criteria.location and criteria.location.lower() != "france":
-            parts.append(criteria.location)
-
         return " ".join(parts) if parts else ""
 
     def _build_filters(self, criteria: SearchCriteria) -> str:
@@ -566,17 +489,11 @@ class WTTJScraper(BaseScraper):
         criteria: SearchCriteria,
         cutoff: Optional[datetime] = None,
     ) -> bool:
-        """Applique les critères qui nécessitent une validation après parsing."""
+        """Teste les incompatibilités connues ; le pipeline utilise un score."""
         if criteria.title and not self._title_matches(job.title, criteria.title):
             return False
 
-        if (
-            ExperienceLevel.JUNIOR in criteria.experience_levels
-            and self._junior_title_is_excluded(job.title)
-        ):
-            return False
-
-        if criteria.contract_types and job.contract_type not in criteria.contract_types:
+        if criteria.contract_types and job.contract_type is not None and job.contract_type not in criteria.contract_types:
             return False
 
         if (
@@ -587,6 +504,7 @@ class WTTJScraper(BaseScraper):
 
         if (
             criteria.experience_levels
+            and job.experience_level is not None
             and job.experience_level not in criteria.experience_levels
         ):
             return False
@@ -602,7 +520,7 @@ class WTTJScraper(BaseScraper):
         cutoff = cutoff or self._date_cutoff(criteria)
         if cutoff:
             if job.posted_at is None:
-                return False
+                return True
             posted_at = job.posted_at
             if posted_at.tzinfo is None:
                 posted_at = posted_at.replace(tzinfo=timezone.utc)
@@ -635,11 +553,6 @@ class WTTJScraper(BaseScraper):
 
         return True
 
-    @classmethod
-    def _junior_title_is_excluded(cls, title: str) -> bool:
-        """Détecte les intitulés explicitement refusés pour une recherche junior."""
-        return junior_title_is_excluded(title)
-
     def _parse_hit(self, hit: dict, prefer_france: bool = False) -> Optional[JobOffer]:
         """
         Parse un résultat Algolia en JobOffer.
@@ -655,9 +568,7 @@ class WTTJScraper(BaseScraper):
             if not job_id:
                 return None
 
-            title = hit.get("name", "").strip()
-            if not title:
-                return None
+            title = (hit.get("name") or "Non spécifié").strip()
 
             # Entreprise
             organization = hit.get("organization", {})
@@ -709,11 +620,14 @@ class WTTJScraper(BaseScraper):
 
             # Niveau d'expérience
             exp_min = hit.get("experience_level_minimum")
+            try:
+                exp_min = float(exp_min) if exp_min is not None else None
+            except (TypeError, ValueError):
+                exp_min = None
             experience_level = None
             if contract_type == ContractType.STAGE:
                 experience_level = ExperienceLevel.INTERNSHIP
             elif exp_min is not None:
-                exp_min = float(exp_min)
                 if exp_min <= 1:
                     experience_level = ExperienceLevel.JUNIOR
                 elif exp_min <= 3:
@@ -744,6 +658,11 @@ class WTTJScraper(BaseScraper):
                 location=location or "France",
                 description=description,
                 contract_type=contract_type,
+                workplace_type={
+                    "fulltime": WorkplaceType.REMOTE,
+                    "partial": WorkplaceType.HYBRID,
+                    "no": WorkplaceType.ON_SITE,
+                }.get(hit.get("remote")),
                 experience_level=experience_level,
                 posted_at=posted_at,
             )

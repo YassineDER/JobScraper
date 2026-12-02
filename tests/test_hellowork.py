@@ -1,10 +1,10 @@
-"""Tests hors réseau des exclusions junior et de la pagination HelloWork."""
+"""Tests hors réseau du classement junior et de la pagination HelloWork."""
 
 import json
 import unittest
 from unittest.mock import patch
 
-from jobscraper.models.job import ExperienceLevel, SearchCriteria
+from jobscraper.models.job import ExperienceLevel, JobStatus, SearchCriteria
 from jobscraper.scrapers.hellowork import HelloWorkScraper
 
 
@@ -43,7 +43,7 @@ def detail_page(title, qualifications="<p>Un an d'expérience en Python.</p>", m
 
 
 class HelloWorkJuniorTests(unittest.TestCase):
-    def test_excluded_page_does_not_hide_later_junior_jobs(self):
+    def test_pagination_keeps_all_candidates_and_ranks_juniors_first(self):
         rejected = [
             ("1", "Développeur SENIOR"),
             ("2", "Développeuse experte Python"),
@@ -57,14 +57,17 @@ class HelloWorkJuniorTests(unittest.TestCase):
             scraper, "_fetch_page",
             side_effect=[
                 listing_page(rejected), listing_page(accepted),
+                "<html></html>",
+                *[detail_page(title, "<p>5 ans d'expérience.</p>") for _, title in rejected],
                 detail_page("Développeur junior Python"),
             ],
         ) as fetch:
             jobs = list(scraper.search(SearchCriteria(
-                experience_levels=[ExperienceLevel.JUNIOR], max_results=1,
+                experience_levels=[ExperienceLevel.JUNIOR], max_results=10,
             )))
-        self.assertEqual([job.id for job in jobs], ["hellowork_6"])
-        self.assertEqual(fetch.call_count, 3)
+        self.assertEqual(jobs[0].id, "hellowork_6")
+        self.assertEqual(len(jobs), 6)
+        self.assertEqual(fetch.call_count, 9)
         self.assertIn("Développer des applications", jobs[0].description)
 
     def test_no_junior_filter_keeps_excluded_titles(self):
@@ -108,7 +111,7 @@ class HelloWorkJuniorTests(unittest.TestCase):
         self.assertEqual(job.contract_type.value, "cdd")
         self.assertIsNotNone(job.posted_at)
 
-    def test_search_skips_non_junior_details_before_counting_results(self):
+    def test_search_ranks_compatible_details_before_limiting_results(self):
         scraper = HelloWorkScraper({"delay": 0})
         with patch.object(scraper, "_fetch_page", side_effect=[
             listing_page([("1", "Développeur Python"), ("2", "Développeur Java")]),
@@ -124,7 +127,7 @@ class HelloWorkJuniorTests(unittest.TestCase):
         self.assertEqual(fetch.call_count, 3)
         self.assertEqual([job.id for job in jobs], ["hellowork_2"])
 
-    def test_missing_jobposting_is_not_exported_without_description(self):
+    def test_missing_jobposting_keeps_partial_listing(self):
         scraper = HelloWorkScraper({"delay": 0})
         with patch.object(scraper, "_fetch_page", side_effect=[
             listing_page([("1", "Développeur Python")]),
@@ -132,7 +135,9 @@ class HelloWorkJuniorTests(unittest.TestCase):
             "<html></html>",
         ]):
             jobs = list(scraper.search(SearchCriteria(max_results=1)))
-        self.assertEqual(jobs, [])
+        self.assertEqual([job.id for job in jobs], ["hellowork_1"])
+        self.assertEqual(jobs[0].status, JobStatus.PARTIAL)
+        self.assertIsNone(jobs[0].description)
         self.assertEqual(scraper.detail_failures, 1)
 
 

@@ -15,6 +15,7 @@ from jobscraper.models.job import (
     DatePosted,
     ExperienceLevel,
     JobOffer,
+    JobStatus,
     SearchCriteria,
     SortBy,
     WorkplaceType,
@@ -95,7 +96,7 @@ class LinkedInScraper(BaseScraper):
         super().__init__(config)
         self.delay_between_requests = config.get("delay", 2) if config else 2
 
-    def search(self, criteria: SearchCriteria) -> Iterator[JobOffer]:
+    def _search(self, criteria: SearchCriteria) -> Iterator[JobOffer]:
         """
         Recherche des offres d'emploi sur LinkedIn.
 
@@ -129,9 +130,6 @@ class LinkedInScraper(BaseScraper):
 
                 new_jobs_on_page = 0
                 for card in job_cards:
-                    if jobs_found >= max_results:
-                        break
-
                     job = self._parse_job_card(card)
                     if job:
                         # Déduplication par ID
@@ -149,7 +147,8 @@ class LinkedInScraper(BaseScraper):
                     break
 
                 start += 25  # LinkedIn pagine par 25
-                time.sleep(self.delay_between_requests)
+                if jobs_found < max_results:
+                    time.sleep(self.delay_between_requests)
 
             except Exception as e:
                 logger.error(f"Erreur lors de la recherche: {e}")
@@ -167,16 +166,31 @@ class LinkedInScraper(BaseScraper):
         Returns:
             JobOffer avec tous les détails ou None
         """
+        job_id = job_id.removeprefix("linkedin_")
+        listing = self._known_jobs.get(f"linkedin_{job_id}")
         url = f"{self.base_url}/jobs/view/{job_id}"
         logger.debug(f"Récupération détails: {url}")
 
         try:
             html = self._fetch_page(url)
             soup = BeautifulSoup(html, "lxml")
-            return self._parse_job_details(soup, job_id, url)
+            detailed = self._parse_job_details(soup, job_id, url)
+            if detailed is None and listing:
+                return listing.model_copy(update={
+                    "enrichment_error": "Fiche de détail LinkedIn incomplète",
+                })
+            return detailed
         except Exception as e:
-            logger.error(f"Erreur récupération détails job {job_id}: {e}")
-            return None
+            cause = e.last_attempt.exception() if hasattr(e, "last_attempt") else e
+            response = getattr(cause, "response", None)
+            status_code = getattr(response, "status_code", None)
+            logger.warning(
+                "Détails LinkedIn indisponibles pour {} (HTTP {}): {} ; conservation de la carte de recherche",
+                job_id,
+                status_code or "réseau",
+                cause,
+            )
+            return self._detail_error(listing, e) if listing else None
 
     @staticmethod
     def is_over_100_application_activity(text: Optional[str]) -> bool:
@@ -377,11 +391,6 @@ class LinkedInScraper(BaseScraper):
             )
             company = company_elem.get_text(strip=True) if company_elem else None
 
-            # Filtrer les offres masquées par LinkedIn
-            if self._is_masked(title) or self._is_masked(company):
-                logger.debug(f"Offre masquée ignorée: {title} @ {company}")
-                return None
-
             # Localisation
             location_elem = card.select_one(
                 "span.job-search-card__location, "
@@ -398,15 +407,15 @@ class LinkedInScraper(BaseScraper):
             job_id = None
             if url:
                 # L'ID est le dernier nombre dans l'URL avant les paramètres
-                match = re.search(r"-(\d+)(?:\?|$)", url)
-                if not match:
-                    # Fallback: chercher dans data-entity-urn
-                    urn = card.get("data-entity-urn", "")
-                    match = re.search(r"jobPosting:(\d+)", urn)
+                match = re.search(r"(?:-|/view/)(\d+)(?:[/?]|$)", url)
+                if match:
+                    job_id = match.group(1)
+            if job_id is None:
+                match = re.search(r"jobPosting:(\d+)", card.get("data-entity-urn", ""))
                 if match:
                     job_id = match.group(1)
 
-            if not all([title, company, job_id]):
+            if not job_id:
                 return None
 
             # Date de publication
@@ -416,8 +425,8 @@ class LinkedInScraper(BaseScraper):
                 id=f"linkedin_{job_id}",
                 source=self.name,
                 url=url or f"{self.base_url}/jobs/view/{job_id}",
-                title=title,
-                company=company,
+                title=title or "Non spécifié",
+                company=company or "Non spécifié",
                 location=location or "France",
                 posted_at=posted_at,
             )
@@ -541,6 +550,7 @@ class LinkedInScraper(BaseScraper):
 
             contract_type = None
             experience_level = None
+            workplace_type = None
 
             for item in criteria_items:
                 text = item.get_text(strip=True).lower()
@@ -552,6 +562,13 @@ class LinkedInScraper(BaseScraper):
                     contract_type = ContractType.STAGE
                 elif "alternance" in text or "apprenticeship" in text:
                     contract_type = ContractType.ALTERNANCE
+
+                if "hybrid" in text or "hybride" in text:
+                    workplace_type = WorkplaceType.HYBRID
+                elif "remote" in text or "télétravail complet" in text:
+                    workplace_type = WorkplaceType.REMOTE
+                elif "on-site" in text or "sur site" in text:
+                    workplace_type = WorkplaceType.ON_SITE
 
                 if "entry" in text or "junior" in text or "débutant" in text:
                     experience_level = ExperienceLevel.JUNIOR
@@ -571,7 +588,9 @@ class LinkedInScraper(BaseScraper):
                 company=company,
                 location=location,
                 description=description_text,
+                status=JobStatus.VERIFIED if description_text else JobStatus.PARTIAL,
                 contract_type=contract_type,
+                workplace_type=workplace_type,
                 experience_level=experience_level,
                 application_activity=application_activity,
             )

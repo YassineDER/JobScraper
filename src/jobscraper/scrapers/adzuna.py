@@ -3,6 +3,7 @@
 import os
 from datetime import datetime
 from typing import Dict, Iterator, List, Optional
+from urllib.parse import urlencode
 
 import requests
 from loguru import logger
@@ -16,6 +17,7 @@ from jobscraper.models.job import (
     SortBy,
 )
 from jobscraper.scrapers.base import BaseScraper
+from jobscraper.utils.experience import experience_level_from_description
 
 
 class AdzunaScraper(BaseScraper):
@@ -64,7 +66,7 @@ class AdzunaScraper(BaseScraper):
                 "ou obtenir des clés sur https://developer.adzuna.com/"
             )
 
-    def search(self, criteria: SearchCriteria) -> Iterator[JobOffer]:
+    def _search(self, criteria: SearchCriteria) -> Iterator[JobOffer]:
         """
         Recherche des offres d'emploi via l'API Adzuna.
 
@@ -100,9 +102,6 @@ class AdzunaScraper(BaseScraper):
 
                 new_jobs_on_page = 0
                 for result in results:
-                    if jobs_found >= max_results:
-                        break
-
                     job = self._parse_result(result)
                     if job:
                         if job.id in seen_ids:
@@ -206,7 +205,7 @@ class AdzunaScraper(BaseScraper):
             params["salary_min"] = int(criteria.salary_min)
 
         # Construire l'URL
-        query_string = "&".join(f"{k}={v}" for k, v in params.items())
+        query_string = urlencode(params)
         return f"{base}?{query_string}"
 
     def _parse_result(self, result: dict) -> Optional[JobOffer]:
@@ -228,11 +227,8 @@ class AdzunaScraper(BaseScraper):
             company = result.get("company", {}).get("display_name", "").strip()
             location = result.get("location", {}).get("display_name", "").strip()
 
-            if not title or not company:
-                return None
-
             # URL de l'offre
-            url = result.get("redirect_url", "")
+            url = result.get("redirect_url") or f"https://www.adzuna.fr/details/{job_id}"
 
             # Description
             description = result.get("description", "")
@@ -262,10 +258,12 @@ class AdzunaScraper(BaseScraper):
                 id=f"adzuna_{job_id}",
                 source=self.name,
                 url=url,
-                title=title,
-                company=company,
+                title=title or "Non spécifié",
+                company=company or "Non spécifié",
                 location=location or "France",
                 description=description,
+                salary_min=result.get("salary_min"),
+                experience_level=experience_level_from_description(description),
                 contract_type=contract_type,
                 posted_at=posted_at,
             )

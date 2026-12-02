@@ -14,9 +14,12 @@ from jobscraper.models.job import (
     DatePosted,
     ExperienceLevel,
     JobOffer,
+    JobStatus,
     SearchCriteria,
 )
 from jobscraper.scrapers.base import BaseScraper
+from jobscraper.utils.geocoding import france_travail_location
+from jobscraper.utils.experience import experience_level_from_description
 
 
 class FranceTravailScraper(BaseScraper):
@@ -59,7 +62,7 @@ class FranceTravailScraper(BaseScraper):
             "Connection": "keep-alive",
         }
 
-    def search(self, criteria: SearchCriteria) -> Iterator[JobOffer]:
+    def _search(self, criteria: SearchCriteria) -> Iterator[JobOffer]:
         """
         Recherche des offres d'emploi sur France Travail.
 
@@ -93,9 +96,6 @@ class FranceTravailScraper(BaseScraper):
 
                 new_jobs_on_page = 0
                 for card in job_cards:
-                    if jobs_found >= max_results:
-                        break
-
                     job = self._parse_job_card(card)
                     if job:
                         if job.id in seen_ids:
@@ -111,7 +111,8 @@ class FranceTravailScraper(BaseScraper):
                     break
 
                 page += 1
-                time.sleep(self.delay_between_requests)
+                if jobs_found < max_results:
+                    time.sleep(self.delay_between_requests)
 
             except Exception as e:
                 logger.error(f"Erreur lors de la recherche: {e}")
@@ -129,7 +130,8 @@ class FranceTravailScraper(BaseScraper):
         Returns:
             JobOffer avec tous les détails ou None
         """
-        numeric_id = job_id.replace("francetravail_", "")
+        numeric_id = job_id.removeprefix("francetravail_")
+        listing = self._known_jobs.get(f"francetravail_{numeric_id}")
         url = f"{self.base_url}/offres/recherche/detail/{numeric_id}"
         logger.debug(f"Récupération détails: {url}")
 
@@ -139,7 +141,7 @@ class FranceTravailScraper(BaseScraper):
             return self._parse_job_details(soup, numeric_id, url)
         except Exception as e:
             logger.error(f"Erreur récupération détails job {job_id}: {e}")
-            return None
+            return self._detail_error(listing, e) if listing else None
 
     def _build_search_url(self, criteria: SearchCriteria) -> str:
         """
@@ -165,9 +167,13 @@ class FranceTravailScraper(BaseScraper):
             "tri": "0",  # Pertinence
         }
 
-        # Ajouter la localisation aux mots-clés (le paramètre lieux nécessite un code commune)
+        # France Travail attend un code INSEE avec le suffixe C pour les communes.
         if criteria.location and criteria.location.lower() != "france":
-            keywords_parts.append(criteria.location)
+            place = france_travail_location(criteria.location)
+            if place:
+                params["lieux"] = place
+            else:
+                logger.warning("Lieu France Travail non résolu : {}, recherche élargie", criteria.location)
 
         if keywords_parts:
             params["motsCles"] = " ".join(keywords_parts)
@@ -298,18 +304,15 @@ class FranceTravailScraper(BaseScraper):
                 date_text = date_elem.get_text(strip=True)
                 posted_at = self._parse_relative_date(date_text)
 
-            # Validation minimale
-            if not title:
-                return None
-
             return JobOffer(
                 id=f"francetravail_{job_id}",
                 source=self.name,
                 url=url,
-                title=title,
+                title=title or "Non spécifié",
                 company=company or "Entreprise confidentielle",
                 location=location or "France",
                 description=description,
+                experience_level=experience_level_from_description(description),
                 contract_type=contract_type,
                 posted_at=posted_at,
             )
@@ -387,6 +390,8 @@ class FranceTravailScraper(BaseScraper):
                 company=company,
                 location=location,
                 description=description,
+                status=JobStatus.VERIFIED if description else JobStatus.PARTIAL,
+                experience_level=experience_level_from_description(description),
             )
 
         except Exception as e:

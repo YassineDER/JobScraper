@@ -62,18 +62,18 @@ class ExperienceTests(unittest.TestCase):
             )
 
         cards = [offer("1"), offer("2"), offer("3")]
-        details = {"1": offer("1", ExperienceLevel.JUNIOR),
-                   "2": offer("2", ExperienceLevel.SENIOR), "3": None}
-        with patch("jobscraper.cli.LinkedInScraper") as scraper_class:
-            scraper = scraper_class.return_value.__enter__.return_value
-            scraper.search.return_value = iter(cards)
-            scraper.get_job_details.side_effect = lambda identifier: details[identifier]
-            result = CliRunner().invoke(main, ["search", "-s", "linkedin", "-e", "junior"])
+        details = {"linkedin_1": offer("1", ExperienceLevel.JUNIOR),
+                   "linkedin_2": offer("2", ExperienceLevel.SENIOR), "linkedin_3": None}
+        with patch.object(LinkedInScraper, "_search", return_value=iter(cards)):
+            with patch.object(LinkedInScraper, "get_job_details", side_effect=lambda identifier: details[identifier]) as fetch:
+                result = CliRunner().invoke(main, ["search", "-s", "linkedin", "-e", "junior"])
         self.assertEqual(result.exit_code, 0, result.output)
-        self.assertEqual(scraper.get_job_details.call_count, 3)
+        self.assertEqual(fetch.call_count, 3)
         self.assertIn("Job 1", result.output)
-        self.assertNotIn("Job 2", result.output)
+        self.assertIn("Job 2", result.output)
         self.assertIn("Job 3", result.output)
+        self.assertLess(result.output.index("Job 1"), result.output.index("Job 3"))
+        self.assertLess(result.output.index("Job 3"), result.output.index("Job 2"))
 
 
 if __name__ == "__main__":

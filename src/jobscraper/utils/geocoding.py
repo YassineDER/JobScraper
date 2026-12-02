@@ -1,6 +1,9 @@
 """Utilitaires de géocodage pour convertir les noms de villes en coordonnées."""
 
 from typing import Dict, Optional, Tuple
+from functools import lru_cache
+import re
+import unicodedata
 
 import requests
 from loguru import logger
@@ -73,6 +76,54 @@ FRENCH_CITIES: Dict[str, Tuple[float, float]] = {
     "cergy": (49.0364, 2.0634),
     "la défense": (48.8918, 2.2383),
 }
+
+
+@lru_cache(maxsize=256)
+def france_travail_location(location: str) -> Optional[str]:
+    """Résout un lieu en code France Travail sans polluer les mots-clés."""
+    location = location.strip()
+    if re.fullmatch(r"(?:\d{2,5}|2[AB]\d{0,3})[CDR]", location, re.IGNORECASE):
+        return location.upper()
+    if re.fullmatch(r"(?:\d{2}|97\d|2[AB])", location, re.IGNORECASE):
+        return location.upper() + "D"
+    normalized = " ".join(re.findall(r"[a-z0-9]+", "".join(
+        char for char in unicodedata.normalize("NFKD", location.casefold())
+        if not unicodedata.combining(char)
+    )))
+    regions = {
+        "auvergne rhone alpes": "84", "bourgogne franche comte": "27",
+        "bretagne": "53", "centre val de loire": "24", "corse": "94",
+        "grand est": "44", "hauts de france": "32", "ile de france": "11",
+        "normandie": "28", "nouvelle aquitaine": "75", "occitanie": "76",
+        "pays de la loire": "52", "provence alpes cote d azur": "93",
+        "guadeloupe": "01", "martinique": "02", "guyane": "03",
+        "la reunion": "04", "mayotte": "06",
+    }
+    if normalized in regions:
+        return regions[normalized] + "R"
+    cities = {
+        "paris": "75056", "marseille": "13055", "lyon": "69123",
+        "toulouse": "31555", "nice": "06088", "nantes": "44109",
+        "strasbourg": "67482", "montpellier": "34172", "bordeaux": "33063",
+        "lille": "59350", "rennes": "35238", "grenoble": "38185",
+    }
+    if location.casefold() in cities:
+        return cities[location.casefold()] + "C"
+    try:
+        response = requests.get(
+            "https://geo.api.gouv.fr/communes",
+            params={"nom": location, "fields": "code", "boost": "population", "limit": 1},
+            timeout=10,
+        )
+        response.raise_for_status()
+        places = response.json()
+        if isinstance(places, list) and places and isinstance(places[0], dict):
+            code = places[0].get("code", "")
+            if re.fullmatch(r"(?:\d{5}|2[AB]\d{3})", code):
+                return code + "C"
+    except (requests.RequestException, ValueError, TypeError) as exc:
+        logger.warning("Erreur de résolution France Travail pour {} : {}", location, exc)
+    return None
 
 
 def geocode(location: str) -> Optional[Tuple[float, float]]:

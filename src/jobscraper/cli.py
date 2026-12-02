@@ -23,6 +23,7 @@ from jobscraper.scrapers.adzuna import AdzunaScraper
 from jobscraper.scrapers.hellowork import HelloWorkScraper
 from jobscraper.scrapers.francetravail import FranceTravailScraper
 from jobscraper.scrapers.wttj import WTTJScraper
+from jobscraper.utils.relevance import rank_jobs
 
 console = Console()
 
@@ -47,8 +48,8 @@ def main(ctx: click.Context, verbose: bool) -> None:
 
 
 @main.command()
-@click.option("--keywords", "-k", multiple=True, help="Mots-clés de recherche")
-@click.option("--title", "-t", help="Titre de poste exact (recherche précise)")
+@click.option("--keywords", "-k", multiple=True, help="Expression de recherche indépendante (répétable)")
+@click.option("--title", "-t", help="Intitulé recherché (requête dédiée et préférence)")
 @click.option("--location", "-l", default="France", help="Localisation (ville, région, pays)")
 @click.option("--radius", "-r", type=click.Choice(["5", "10", "25", "50", "100"]), help="Rayon de recherche en km")
 @click.option("--contract", "-c", multiple=True,
@@ -65,7 +66,7 @@ def main(ctx: click.Context, verbose: bool) -> None:
 @click.option("--sort", type=click.Choice(["relevance", "date"]), default="relevance",
               help="Tri des résultats")
 @click.option("--company", multiple=True, help="Entreprises spécifiques")
-@click.option("--max-results", "-n", default=50, help="Nombre maximum de résultats")
+@click.option("--max-results", "-n", type=click.IntRange(min=1), default=50, help="Maximum par source après fusion et classement")
 @click.option("--output", "-o", type=click.Path(), help="Fichier de sortie")
 @click.option("--format", "output_format", type=click.Choice(["json", "csv", "table"]), default="table")
 @click.option("--details", "-d", is_flag=True, help="Récupérer les détails complets")
@@ -165,98 +166,34 @@ def search(
 
     jobs = []
 
-    # Scraping LinkedIn
-    if "linkedin" in sources_to_use:
-        with LinkedInScraper({"delay": config.linkedin.delay_between_requests}) as scraper:
-            with console.status("[bold green]Scraping LinkedIn...") as status:
-                for job in scraper.search(criteria):
-                    jobs.append(job)
-                    status.update(f"[bold green]LinkedIn... {len(jobs)} offres trouvées")
+    import os
 
-            check_junior = ExperienceLevel.JUNIOR in criteria.experience_levels
-            if (details or criteria.exclude_over_100_applicants or check_junior) and jobs:
-                linkedin_jobs = [j for j in jobs if j.source == "linkedin"]
-                enriched = []
-                excluded_count = 0
-                excluded_experience_count = 0
-                with console.status("[bold cyan]Détails LinkedIn...") as status:
-                    for i, job in enumerate(linkedin_jobs, 1):
-                        status.update(f"[bold cyan]Détails LinkedIn... {i}/{len(linkedin_jobs)}")
-                        job_id = job.id.replace("linkedin_", "")
-                        detailed = scraper.get_job_details(job_id)
-                        if (
-                            check_junior
-                            and detailed
-                            and detailed.experience_level is not None
-                            and detailed.experience_level not in criteria.experience_levels
-                        ):
-                            excluded_experience_count += 1
-                            continue
-                        if (
-                            criteria.exclude_over_100_applicants
-                            and detailed
-                            and scraper.is_over_100_application_activity(
-                                detailed.application_activity
-                            )
-                        ):
-                            excluded_count += 1
-                            continue
-                        if detailed and detailed.posted_at is None:
-                            detailed.posted_at = job.posted_at
-                        enriched.append(detailed if detailed else job)
-                # Remplacer les jobs LinkedIn par les enrichis
-                jobs = [j for j in jobs if j.source != "linkedin"] + enriched
-                if excluded_experience_count:
-                    console.print(
-                        f"[yellow]{excluded_experience_count} offre(s) LinkedIn exclue(s) "
-                        "(niveau d'expérience incompatible).[/yellow]"
-                    )
-                if excluded_count:
-                    console.print(
-                        f"[yellow]{excluded_count} offre(s) LinkedIn exclue(s) "
-                        "(plus de 100 candidatures ou clics sur Postuler).[/yellow]"
-                    )
+    source_configs = [
+        (
+            "linkedin",
+            LinkedInScraper,
+            {
+                "delay": config.linkedin.delay_between_requests,
+                "max_retries": config.linkedin.max_retries,
+            },
+        ),
+        ("hellowork", HelloWorkScraper, {"delay": config.hellowork.delay_between_requests}),
+        ("francetravail", FranceTravailScraper, {"delay": config.francetravail.delay_between_requests}),
+        ("adzuna", AdzunaScraper, {
+            "app_id": os.getenv("ADZUNA_APP_ID"), "app_key": os.getenv("ADZUNA_APP_KEY"),
+        }),
+        ("wttj", WTTJScraper, {"delay": config.wttj.delay_between_requests}),
+    ]
+    for name, scraper_class, scraper_config in source_configs:
+        if name not in sources_to_use:
+            continue
+        scraper_config.update(data_dir=config.data_dir, enrich=details)
+        with scraper_class(scraper_config) as scraper:
+            with console.status(f"[bold green]Recherche {name}..."):
+                jobs.extend(scraper.search(criteria))
 
-    # Scraping HelloWork
-    if "hellowork" in sources_to_use:
-        with HelloWorkScraper({"delay": config.hellowork.delay_between_requests}) as scraper:
-            with console.status("[bold magenta]Scraping HelloWork...") as status:
-                initial_count = len(jobs)
-                for job in scraper.search(criteria):
-                    jobs.append(job)
-                    status.update(f"[bold magenta]HelloWork... {len(jobs) - initial_count} offres trouvées")
-
-    # Scraping France Travail (ex Pôle Emploi)
-    if "francetravail" in sources_to_use:
-        with FranceTravailScraper({"delay": config.francetravail.delay_between_requests}) as scraper:
-            with console.status("[bold blue]Scraping France Travail...") as status:
-                initial_count = len(jobs)
-                for job in scraper.search(criteria):
-                    jobs.append(job)
-                    status.update(f"[bold blue]France Travail... {len(jobs) - initial_count} offres trouvées")
-
-    # Scraping Adzuna (agrégateur: Indeed, Monster, etc.)
-    if "adzuna" in sources_to_use:
-        import os
-        adzuna_config = {
-            "app_id": os.getenv("ADZUNA_APP_ID"),
-            "app_key": os.getenv("ADZUNA_APP_KEY"),
-        }
-        with AdzunaScraper(adzuna_config) as scraper:
-            with console.status("[bold yellow]Scraping Adzuna (Indeed, Monster...)...") as status:
-                initial_count = len(jobs)
-                for job in scraper.search(criteria):
-                    jobs.append(job)
-                    status.update(f"[bold yellow]Adzuna... {len(jobs) - initial_count} offres trouvées")
-
-    # Scraping Welcome to the Jungle (WTTJ)
-    if "wttj" in sources_to_use:
-        with WTTJScraper({"delay": config.wttj.delay_between_requests}) as scraper:
-            with console.status("[bold red]Scraping Welcome to the Jungle...") as status:
-                initial_count = len(jobs)
-                for job in scraper.search(criteria):
-                    jobs.append(job)
-                    status.update(f"[bold red]WTTJ... {len(jobs) - initial_count} offres trouvées")
+    jobs = rank_jobs(jobs, criteria)
+    console.print(f"[dim]Découvertes conservées dans {config.data_dir / 'jobs.sqlite3'}[/dim]")
 
     if not jobs:
         console.print("[yellow]Aucune offre trouvée.[/yellow]")
@@ -282,6 +219,8 @@ def display_jobs_table(jobs: List) -> None:
     table.add_column("Entreprise", style="magenta")
     table.add_column("Localisation", style="green")
     table.add_column("Source")
+    table.add_column("Statut")
+    table.add_column("Score", justify="right")
 
     for job in jobs[:20]:  # Limiter l'affichage
         table.add_row(
@@ -289,6 +228,8 @@ def display_jobs_table(jobs: List) -> None:
             job.company[:25] + "..." if len(job.company) > 25 else job.company,
             job.location[:20] + "..." if len(job.location) > 20 else job.location,
             job.source,
+            job.status.value,
+            f"{job.relevance_score:.1f}",
         )
 
     console.print(table)
@@ -320,9 +261,15 @@ def save_jobs_csv(jobs: List, output: Optional[str]) -> None:
 
     fieldnames = [
         "id", "source", "title", "company", "location", "url",
-        "contract_type", "experience_level", "posted_at", "description",
-        "application_activity",
+        "contract_type", "workplace_type", "salary_min", "experience_level", "posted_at", "description",
+        "application_activity", "status", "enrichment_error",
+        "experience_match", "relevance_score", "matched_queries",
     ]
+
+    def csv_row(job):
+        data = job.model_dump(mode="json")
+        data["matched_queries"] = json.dumps(data["matched_queries"], ensure_ascii=False)
+        return {key: data.get(key) for key in fieldnames}
 
     if output:
         path = Path(output)
@@ -331,15 +278,15 @@ def save_jobs_csv(jobs: List, output: Optional[str]) -> None:
             writer = csv.DictWriter(f, fieldnames=fieldnames)
             writer.writeheader()
             for job in jobs:
-                writer.writerow({k: getattr(job, k, "") for k in fieldnames})
+                writer.writerow(csv_row(job))
         console.print(f"[green]Offres sauvegardées dans {output}[/green]")
     else:
         output_buffer = StringIO()
         writer = csv.DictWriter(output_buffer, fieldnames=fieldnames)
         writer.writeheader()
         for job in jobs:
-            writer.writerow({k: str(getattr(job, k, "")) for k in fieldnames})
-        console.print(output_buffer.getvalue())
+            writer.writerow(csv_row(job))
+        click.echo(output_buffer.getvalue(), nl=False)
 
 
 @main.command()

@@ -15,12 +15,12 @@ from jobscraper.models.job import (
     DatePosted,
     ExperienceLevel,
     JobOffer,
+    JobStatus,
     SearchCriteria,
     SortBy,
 )
 from jobscraper.scrapers.base import BaseScraper
 from jobscraper.utils.experience import experience_level_from_description
-from jobscraper.utils.title_filters import junior_title_is_excluded
 
 
 class HelloWorkScraper(BaseScraper):
@@ -78,117 +78,37 @@ class HelloWorkScraper(BaseScraper):
             "Connection": "keep-alive",
         }
 
-    def search(self, criteria: SearchCriteria) -> Iterator[JobOffer]:
-        """
-        Recherche des offres d'emploi sur HelloWork.
+    enrich_by_default = True
 
-        Args:
-            criteria: Critères de recherche
-
-        Yields:
-            JobOffer: Les offres d'emploi trouvées
-        """
+    def _search(self, criteria: SearchCriteria) -> Iterator[JobOffer]:
+        """Découvre les cartes sans exclure les informations manquantes."""
         url = self._build_search_url(criteria)
-        logger.info(f"Recherche HelloWork: {url}")
-
         page = 1
-        jobs_found = 0
-        max_results = criteria.max_results
-        seen_ids: set = set()
-        filter_junior = ExperienceLevel.JUNIOR in criteria.experience_levels
-        junior_title_exclusions = 0
-        unknown_experience_count = 0
-        self._known_jobs.clear()
-        self._details_cache.clear()
-        self.detail_failures = 0
-
-        while jobs_found < max_results:
+        count = 0
+        seen_ids = set()
+        while count < criteria.max_results:
             page_url = f"{url}&p={page}" if page > 1 else url
-            logger.debug(f"Récupération page {page}: {page_url}")
-
             try:
                 self._wait_before_request()
-                html = self._fetch_page(page_url)
-                soup = BeautifulSoup(html, "lxml")
-
-                job_cards = self._extract_job_cards(soup)
-
-                if not job_cards:
-                    logger.info("Plus d'offres trouvées")
+                soup = BeautifulSoup(self._fetch_page(page_url), "lxml")
+                cards = self._extract_job_cards(soup)
+                if not cards:
                     break
-
-                new_jobs_on_page = 0
-                for card in job_cards:
-                    if jobs_found >= max_results:
-                        break
-
+                new_jobs = 0
+                for card in cards:
                     job = self._parse_job_card(card)
-                    if job:
-                        if job.id in seen_ids:
-                            logger.debug(f"Doublon ignoré: {job.id}")
-                            continue
-                        seen_ids.add(job.id)
-                        # Count unseen candidates, not accepted results: a page
-                        # entirely excluded by the junior filter is not the end.
-                        new_jobs_on_page += 1
-                        if filter_junior and junior_title_is_excluded(job.title):
-                            junior_title_exclusions += 1
-                            continue
-                        self._known_jobs[job.id] = job
-                        self._known_jobs[str(job.url)] = job
-                        detailed = self.get_job_details(job.id)
-                        if detailed is None:
-                            continue
-                        if (
-                            criteria.experience_levels
-                            and detailed.experience_level is None
-                        ):
-                            unknown_experience_count += 1
-                        if (
-                            criteria.experience_levels
-                            and detailed.experience_level not in criteria.experience_levels
-                        ):
-                            continue
-                        if (
-                            criteria.contract_types
-                            and detailed.contract_type not in criteria.contract_types
-                        ):
-                            continue
-                        jobs_found += 1
-                        yield detailed
-
-                if new_jobs_on_page == 0:
-                    logger.info("Plus de nouvelles offres")
+                    if job is None or job.id in seen_ids:
+                        continue
+                    seen_ids.add(job.id)
+                    count += 1
+                    new_jobs += 1
+                    yield job
+                if not new_jobs:
                     break
-
-                if jobs_found >= max_results:
-                    break
-
                 page += 1
-
-            except Exception as e:
-                logger.error(f"Erreur lors de la recherche: {e}")
+            except Exception as exc:
+                logger.error("Erreur recherche HelloWork '{}': {}", url, exc)
                 break
-
-        logger.info(f"Recherche terminée: {jobs_found} offres uniques trouvées")
-        if junior_title_exclusions:
-            logger.info(
-                "HelloWork: {} offre(s) exclue(s) "
-                "(titre incompatible avec le filtre junior)",
-                junior_title_exclusions,
-            )
-        if unknown_experience_count:
-            logger.info(
-                "HelloWork: {} offre(s) exclue(s), expérience non identifiable "
-                "dans les détails",
-                unknown_experience_count,
-            )
-        if self.detail_failures:
-            logger.warning(
-                "HelloWork: {} offre(s) exclue(s), détails inaccessibles ou incomplets. "
-                "Les résultats peuvent être incomplets.",
-                self.detail_failures,
-            )
 
     def get_job_details(self, job_id: str) -> Optional[JobOffer]:
         """
@@ -232,12 +152,15 @@ class HelloWorkScraper(BaseScraper):
             soup = BeautifulSoup(html, "lxml")
             detailed = self._parse_job_details(soup, numeric_id, url, listing)
             if detailed is None:
-                raise ValueError("Fiche JobPosting ou description absente")
+                raise ValueError("Fiche JobPosting absente")
         except Exception as exc:
             self.detail_failures += 1
             logger.warning("Détails HelloWork non vérifiés pour {}: {}", url, exc)
+            if listing:
+                detailed = self._detail_error(listing, exc)
 
-        self._details_cache[numeric_id] = detailed
+        if detailed and detailed.status != JobStatus.RETRY_PENDING:
+            self._details_cache[numeric_id] = detailed
         return detailed.model_copy(deep=True) if detailed else None
 
     def _wait_before_request(self) -> None:
@@ -402,15 +325,11 @@ class HelloWorkScraper(BaseScraper):
                 date_text = date_elem.get_text(strip=True)
                 posted_at = self._parse_relative_date(date_text)
 
-            # Validation minimale
-            if not title:
-                return None
-
             return JobOffer(
                 id=f"hellowork_{job_id}",
                 source=self.name,
                 url=url,
-                title=title,
+                title=title or "Non spécifié",
                 company=company or "Non spécifié",
                 location=location or "France",
                 contract_type=contract_type,
@@ -546,8 +465,6 @@ class HelloWorkScraper(BaseScraper):
             return None
 
         description = self._html_text(data.get("description"))
-        if not description:
-            return None
         qualifications = self._html_text(data.get("qualifications"))
         if qualifications and qualifications not in description:
             full_description = f"{description}\n\n{qualifications}"
@@ -609,6 +526,8 @@ class HelloWorkScraper(BaseScraper):
             company=company or (listing.company if listing else "Non spécifié"),
             location=location or (listing.location if listing else "France"),
             description=full_description,
+            status=JobStatus.VERIFIED if full_description else JobStatus.PARTIAL,
+            enrichment_error=None if full_description else "Description absente des détails",
             contract_type=contract_type,
             experience_level=inferred,
             posted_at=posted_at,
