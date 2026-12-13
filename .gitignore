@@ -19,6 +19,7 @@ venv/
 # Generated scraper output
 results/
 data/
+jobs.json
 
 # Test and tooling caches
 .pytest_cache/

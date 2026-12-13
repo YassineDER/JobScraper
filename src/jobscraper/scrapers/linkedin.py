@@ -95,6 +95,8 @@ class LinkedInScraper(BaseScraper):
         """
         super().__init__(config)
         self.delay_between_requests = config.get("delay", 2) if config else 2
+        self._last_details_request_at: Optional[float] = None
+        self._details_cooldown_until: Optional[float] = None
 
     def _search(self, criteria: SearchCriteria) -> Iterator[JobOffer]:
         """
@@ -171,7 +173,23 @@ class LinkedInScraper(BaseScraper):
         url = f"{self.base_url}/jobs/view/{job_id}"
         logger.debug(f"Récupération détails: {url}")
 
+        if self._details_cooldown_until is not None:
+            if time.monotonic() < self._details_cooldown_until:
+                if listing:
+                    return listing.model_copy(update={
+                        "status": JobStatus.RETRY_PENDING,
+                        "enrichment_error": "Détails suspendus après une limite LinkedIn (HTTP 429)",
+                    })
+                return None
+            self._details_cooldown_until = None
+
         try:
+            if self._last_details_request_at is not None:
+                elapsed = time.monotonic() - self._last_details_request_at
+                remaining = self.delay_between_requests - elapsed
+                if remaining > 0:
+                    time.sleep(remaining)
+            self._last_details_request_at = time.monotonic()
             html = self._fetch_page(url)
             soup = BeautifulSoup(html, "lxml")
             detailed = self._parse_job_details(soup, job_id, url)
@@ -184,6 +202,13 @@ class LinkedInScraper(BaseScraper):
             cause = e.last_attempt.exception() if hasattr(e, "last_attempt") else e
             response = getattr(cause, "response", None)
             status_code = getattr(response, "status_code", None)
+            if status_code == 429:
+                retry_after = (getattr(response, "headers", None) or {}).get("Retry-After")
+                try:
+                    cooldown_seconds = max(0.0, float(retry_after))
+                except (TypeError, ValueError):
+                    cooldown_seconds = 60.0
+                self._details_cooldown_until = time.monotonic() + cooldown_seconds
             logger.warning(
                 "Détails LinkedIn indisponibles pour {} (HTTP {}): {} ; conservation de la carte de recherche",
                 job_id,
